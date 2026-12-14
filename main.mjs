@@ -18,6 +18,18 @@ const WASM_BASE64 =
 
 const PIECE = 32768; // bytes of text, or records, per call: later calls run the code V8 optimises meanwhile
 
+/** At most how many distinct words a text of `size` bytes holds: all the 1-letter words, then all the 2-letter
+ *  ones and so on, each with one separator, until the bytes run out. */
+function maxDistinct(size) {
+  let room = size + 1, words = 0;
+  for (let len = 1, kinds = 26; ; len++, kinds *= 26) {
+    const fit = Math.floor(room / (len + 1));
+    if (fit <= kinds) return words + fit;
+    words += kinds;
+    room -= kinds * (len + 1);
+  }
+}
+
 function main() {
   const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
   const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
@@ -59,9 +71,9 @@ function main() {
       // as big and big enough for the distinct words seen so far projected over the whole text, so that a text of
       // many distinct words grows once, not over and over.
       i = ~i;
-      const projected = (wasm.words.value * (got / Math.max(i, 1)) * 1.25) | 0;
+      const projected = Math.min(wasm.words.value * (got / Math.max(i, 1)) * 1.25, maxDistinct(got));
       bits++;
-      while (bits < 26 && (1 << (bits - 1)) < projected) bits++;
+      while ((1 << (bits - 1)) < projected) bits++;
       const from = rec;
       rec = (end + 63) & ~63;
       tab = rec + (1 << (bits - 1)) * 32;

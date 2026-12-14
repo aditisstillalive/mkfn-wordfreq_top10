@@ -12,10 +12,20 @@ lowercase ASCII words of a text, with exact counts, at the least CPU.
 
 How it works:
 
-- the whole file is read once into a buffer with a trailing space sentinel, so the scanner needs no bounds checks;
-- one byte-level pass finds each run of `a`..`z` and hashes it as it goes, with no regular expression or string;
-- words are keyed by their offset and length in that buffer in an open-addressing table (one `Int32Array`);
-  the hash only picks the slot, and a match is confirmed byte by byte, so colliding words are never merged;
-- one pass over the table keeps the best ten, and only those ten become strings.
+- `main.ts` is one import line: Node.js 22 strips types from `main.ts` at a CPU cost that grows with its size,
+  so the program is `main.mjs`;
+- the counter is WebAssembly that `main.mjs` assembles at start-up with a small assembler of its own
+  (`count`, `cmp`, `select`). Liftoff, V8's baseline wasm compiler, has it running at once. The same loop in
+  JavaScript spent more CPU in the interpreter and in TurboFan's compile than in counting;
+- the file is read straight into the wasm memory, with a separator byte after it so the scanner needs no bounds checks;
+- one byte-level pass finds each run of `a`..`z` and hashes it as it goes (FNV-1), with no regular expression or string;
+- each distinct word gets a 16-byte record (hash, first offset, length, count), found through an open-addressing table
+  of record ids that doubles when half full. The hash only picks the slot: every match is confirmed by length and
+  bytes, so words with equal hashes are never merged;
+- one pass over the records keeps the best ten (count first, then byte order, a word that begins another first),
+  and only those ten become strings.
+
+Measured on this repo's own adversarial inputs and the public practice test against a reference that splits on
+`[^a-z]+`, counts in a `Map` and sorts everything, including a build with every hash forced equal.
 
 MIT licensed.

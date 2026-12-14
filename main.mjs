@@ -1,22 +1,20 @@
 // Top-10 word frequency counter (make.fun "Fastest Top-10 Word Frequency Sprint in Node").
 // Reads the one <id>.in in $MAKEFUN_INPUT_DIR (else /input), writes <id>.out to $MAKEFUN_OUTPUT_DIR (else /output).
 //
-// The counting is WebAssembly: wasm/build.mjs assembles it from its source there and prints it as WASM_BASE64
-// below (`node wasm/build.mjs --check` confirms this file holds that build). V8's baseline wasm compiler (Liftoff)
-// has it running at once, with no JS interpreter warm-up and no long optimising compile; the file is read straight
-// into the wasm memory, with no copy.
+// A word is a maximal run of the bytes a..z; any other byte separates words. The text is read into one Buffer
+// with a separator byte after it and scanned byte by byte; no regular expression, and no string for any word but
+// the ten printed. Counts are exact: every distinct word has a record of four int32s (key, count, first offset,
+// length) in one Int32Array, found through an open-addressing table of record ids kept at most half full. The key
+// packs a word's letters 5 bits each, rotating once it is full, so a word of up to 6 letters is its key and
+// length exactly; a longer one also matches byte by byte, so words with equal keys never merge. The best ten go
+// count first, then ascending byte order, a word that begins another first.
 //
-// A word is a maximal run of the bytes a..z; any other byte separates words. The scanner tests 8 bytes at a time
-// for letters. Counts are exact: every distinct word has a 32-byte record (first 8 bytes, hash, count, first
-// offset, length), found through an open-addressing table of record ids; a word of up to 8 letters matches a
-// record by its bytes and length, and a longer one also by hash and then byte by byte, so words with equal hashes
-// never merge. The best ten go count first, then ascending byte order, a word that begins another first.
+// The hot functions take everything they use as arguments (no module-level state) and run on 32 KiB pieces, so V8
+// optimises them between calls instead of replacing a running loop.
 import { closeSync, fstatSync, openSync, readdirSync, readSync, writeFileSync } from 'node:fs';
 
-const WASM_BASE64 =
-  'AGFzbQEAAAABGARgAn9/AX9gAn9/AX9gA39/fwF/YAABfwMFBAABAgMFAwEAAQYfBn8BQQALfwFBAAt/AUEAC38BQQALfwFBAAt/AUEACwdOCwNtZW0CAAVjb3VudAAAA2NtcAABBnNlbGVjdAACBnJlaGFzaAADA3JlYwMAA3RhYgMBBGJpdHMDAgV3b3JkcwMDAW0DBAVmbG9vcgMFCpUJBMUFAg9/BX4jACECIwEhAyMDIQdBICMCayEEQQEjAnRBAWshBUEBIwJBAWt0IQYCQANAIAAgAU8NASAAKQMAIREgEUL//v379+/fv/8AgyISQp++/Pjx48ePH3wgEkKFipSo0KDBggV8Qn+FgyARQn+Fg0KAgYKEiJCgwIB/gyITUARAIABBCGohAAwBCyAAIBN6p0EDdmoiACEIA0AgACkDACERIBFC//79+/fv37//AIMiEkKfvvz48ePHjx98IBJChYqUqNCgwYIFfEJ/hYMgEUJ/hYNCgIGChIiQoMCAf4NCgIGChIiQoMCAf4UiE1AEQCAAQQhqIQAMAQsgACATeqdBA3ZqIQALIAAgCGshCSAIKQMAIRQgCUEISQRAIBRCASAJQQN0rYZCAX2DIRQLIBQhFSAJQQhLBEAgCEEIaiEOAkADQCAOIABPDQEgDikDACERIAAgDmsiEEEISQRAIBFCASAQQQN0rYZCAX2DIRELIBVCF4kgEYVClfip+pe33puef34hFSAOQQhqIQ4MAAsLCyAVQpX4qfqXt96bnn9+QiCIpyEKIAogBHYhCwNAIAMgC0ECdGooAgAiDUUEQCAHIAZGBEAgByQDIAhBf3MPCyACIAdBBXRqIgwgFDcDACAMIAo2AgggDEEBNgIMIAwgCDYCECAMIAk2AhQgAyALQQJ0aiAHQQFqIgc2AgAMAgsgAiANQQFrQQV0aiEMAkAgDCkDACAUUg0AIAwoAhQgCUcNACAJQQhLBEAgDCgCCCAKRw0BIAwoAhAhD0EIIQ4CQANAIA4gCU8NASAIIA5qKQMAIA8gDmopAwCFIREgCSAOayIQQQhJBEAgEUIBIBBBA3SthkIBfYMhEQsgEVBFDQMgDkEIaiEODAALCwsgDCAMKAIMQQFqNgIMDAILIAtBAWogBXEhCwwACwsLIAckAyAAC2ABB38gACgCECECIAEoAhAhAyAAKAIUIQQgASgCFCEFIAQgBSAEIAVJGyEGAkADQCAHIAZPDQEgAiAHai0AACADIAdqLQAAayIIBEAgCA8LIAdBAWohBwwACwsgBCAFawv0AQEIfyMAIABBBXRqIQMjACABQQV0aiEEIwQhBSMFIQYCQANAIAMgBE8NAQJAIAMoAgwiByAGSQ0AIAVBCkYEQCAHIAZGBEAgAyACKAIkEAFBAEoNAgsLIAVBCkkEQCAFIQggBUEBaiEFBUEJIQgLAkADQCAIRQ0BIAIgCEECdGpBBGsoAgAhCSAJKAIMIgogB0sNASAKIAdGBEAgAyAJEAFBAEoNAgsgAiAIQQJ0aiAJNgIAIAhBAWshCAwACwsgAiAIQQJ0aiADNgIAIAVBCkYEQCACKAIkKAIMIQYLCyADQSBqIQMMAAsLIAUkBCAGJAUgBQt1AQZ/IwAhACMBIQFBICMCayECQQEjAnRBAWshAwJAA0AgBCMDTw0BIAAgBEEFdGooAgggAnYhBQJAA0AgASAFQQJ0aigCAEUNASAFQQFqIANxIQUMAAsLIAEgBUECdGogBEEBajYCACAEQQFqIQQMAAsLQQAL';
-
-const PIECE = 32768; // bytes of text, or records, per call: later calls run the code V8 optimises meanwhile
+const PIECE = 32768; // bytes of text, or records, per call
+const GOLD = -1640531535; // 0x9e3779b1, to spread keys over the table
 
 /** At most how many distinct words a text of `size` bytes holds: all the 1-letter words, then all the 2-letter
  *  ones and so on, each with one separator, until the bytes run out. */
@@ -30,6 +28,90 @@ function maxDistinct(size) {
   }
 }
 
+/** Counts the words that start in buf[i..end) (the last may run past end). st holds [shift, words, limit, -].
+ *  Returns where to go on, or its complement when the table reached its limit and must grow first. */
+function count(buf, tab, rec, st, i, end) {
+  const shift = st[0], mask = tab.length - 1, limit = st[2];
+  let words = st[1];
+  while (i < end) {
+    let c = buf[i];
+    if ((c - 97) >>> 0 > 25) { i++; continue; }
+    const s = i;
+    let k = 0;
+    do {
+      k = ((k << 5) | (k >>> 27)) ^ (c & 31);
+      c = buf[++i];
+    } while ((c - 97) >>> 0 <= 25);
+    const len = i - s;
+    let j = Math.imul(k, GOLD) >>> shift;
+    for (;;) {
+      const id = tab[j];
+      if (id === 0) {
+        const p = words << 2;
+        rec[p] = k; rec[p + 1] = 1; rec[p + 2] = s; rec[p + 3] = len;
+        tab[j] = ++words;
+        if (words >= limit) { st[1] = words; return ~i; }
+        break;
+      }
+      const p = (id - 1) << 2;
+      if (rec[p] === k && rec[p + 3] === len && (len <= 6 || same(buf, rec[p + 2], s, len))) {
+        rec[p + 1]++;
+        break;
+      }
+      j = (j + 1) & mask;
+    }
+  }
+  st[1] = words;
+  return i;
+}
+
+/** Whether the len bytes at a and at b are equal. */
+function same(buf, a, b, len) {
+  for (let n = 0; n < len; n++) if (buf[a + n] !== buf[b + n]) return false;
+  return true;
+}
+
+/** Puts records [0, words) into the empty table. */
+function rehash(tab, rec, shift, words) {
+  const mask = tab.length - 1;
+  for (let id = 0; id < words; id++) {
+    let j = Math.imul(rec[id << 2], GOLD) >>> shift;
+    while (tab[j] !== 0) j = (j + 1) & mask;
+    tab[j] = id + 1;
+  }
+}
+
+/** Whether record a goes before record b: higher count, then lower bytes, a word that begins another first. */
+function before(buf, rec, a, b) {
+  const ca = rec[a + 1], cb = rec[b + 1];
+  if (ca !== cb) return ca > cb;
+  const sa = rec[a + 2], la = rec[a + 3], sb = rec[b + 2], lb = rec[b + 3];
+  const n = la < lb ? la : lb;
+  for (let q = 0; q < n; q++) {
+    const x = buf[sa + q], y = buf[sb + q];
+    if (x !== y) return x < y;
+  }
+  return la < lb;
+}
+
+/** Merges records [from, to) into best, the record offsets of the best ten so far in order; st[3] is how many. */
+function select(buf, rec, best, st, from, to) {
+  let m = st[3];
+  for (let id = from; id < to; id++) {
+    const p = id << 2;
+    let q;
+    if (m === 10) {
+      if (rec[p + 1] < rec[best[9] + 1] || !before(buf, rec, p, best[9])) continue;
+      q = 9;
+    } else {
+      q = m++;
+    }
+    while (q > 0 && before(buf, rec, p, best[q - 1])) { best[q] = best[q - 1]; q--; }
+    best[q] = p;
+  }
+  st[3] = m;
+}
+
 function main() {
   const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
   const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
@@ -37,65 +119,49 @@ function main() {
   for (const f of readdirSync(inDir)) if (f.endsWith('.in')) { name = f; break; }
   const fd = openSync(inDir + '/' + name, 'r');
   const size = fstatSync(fd).size;
-
-  // Memory: the text, a separator byte and at least 63 zero bytes (the scanner reads 8 bytes at a time past a
-  // word's end); the best-ten list (64 bytes); room for 2^(bits-1) records of 32 bytes; the table of 2^bits
-  // slots of 4 bytes, about one slot per 16 bytes of text. A few MB in all: a large wasm memory costs V8 a full
-  // garbage collection, so it grows only when the text has more distinct words than that.
-  let bits = 12;
-  while (bits < 17 && (1 << bits) < (size >>> 4)) bits++;
-  const top = (size + 64 + 63) & ~63;
-  let rec = top + 64;
-  let tab = rec + (1 << (bits - 1)) * 32;
-  let end = tab + (4 << bits);
-
-  const wasm = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(WASM_BASE64, 'base64'))).exports;
-  wasm.mem.grow(Math.ceil(end / 65536) - 1);
-  let mem = Buffer.from(wasm.mem.buffer);
+  const buf = Buffer.allocUnsafe(size + 1);
   let got = 0;
   while (got < size) {
-    const r = readSync(fd, mem, got, size - got, got);
+    const r = readSync(fd, buf, got, size - got, got);
     if (r <= 0) break;
     got += r;
   }
   closeSync(fd);
-  mem[got] = 32;
+  buf[got] = 32; // a separator ends the last word
 
-  wasm.rec.value = rec;
-  wasm.tab.value = tab;
-  wasm.bits.value = bits;
+  // About one table slot per 16 bytes of text to start; at most half of them hold a record.
+  let bits = 12;
+  while (bits < 17 && (1 << bits) < (size >>> 4)) bits++;
+  let tab = new Int32Array(1 << bits);
+  let rec = new Int32Array(4 << (bits - 1));
+  const st = new Int32Array([32 - bits, 0, 1 << (bits - 1), 0]);
   for (let i = 0; i < got; ) {
-    i = wasm.count(i, Math.min(i + PIECE, got));
+    i = count(buf, tab, rec, st, i, Math.min(i + PIECE, got));
     if (i < 0) {
-      // The table is half full: records to a bigger region at the end and a bigger table after it, at least twice
-      // as big and big enough for the distinct words seen so far projected over the whole text, so that a text of
-      // many distinct words grows once, not over and over.
+      // Half full: a table at least twice as big, and big enough for the distinct words seen so far projected
+      // over the whole text, so that a text of many distinct words grows once, not over and over.
       i = ~i;
-      const projected = Math.min(wasm.words.value * (got / Math.max(i, 1)) * 1.25, maxDistinct(got));
+      const words = st[1];
+      const projected = Math.min(words * (got / Math.max(i, 1)) * 1.25, maxDistinct(got));
       bits++;
       while ((1 << (bits - 1)) < projected) bits++;
-      const from = rec;
-      rec = (end + 63) & ~63;
-      tab = rec + (1 << (bits - 1)) * 32;
-      end = tab + (4 << bits);
-      if (end > mem.length) wasm.mem.grow(Math.ceil((end - mem.length) / 65536));
-      mem = Buffer.from(wasm.mem.buffer);
-      mem.copyWithin(rec, from, from + wasm.words.value * 32);
-      wasm.rec.value = rec;
-      wasm.tab.value = tab;
-      wasm.bits.value = bits;
-      wasm.rehash();
+      tab = new Int32Array(1 << bits);
+      const grown = new Int32Array(4 << (bits - 1));
+      grown.set(rec.subarray(0, words << 2));
+      rec = grown;
+      st[0] = 32 - bits;
+      st[2] = 1 << (bits - 1);
+      rehash(tab, rec, 32 - bits, words);
     }
   }
-  const words = wasm.words.value;
-  for (let id = 0; id < words; id += PIECE) wasm.select(id, Math.min(id + PIECE, words), top);
-  const m = wasm.m.value;
 
-  const i32 = new Int32Array(wasm.mem.buffer);
+  const words = st[1];
+  const best = new Int32Array(10);
+  for (let id = 0; id < words; id += PIECE) select(buf, rec, best, st, id, Math.min(id + PIECE, words));
   let out = '';
-  for (let r = 0; r < m; r++) {
-    const p = i32[(top >> 2) + r] >> 2;
-    out += mem.latin1Slice(i32[p + 4], i32[p + 4] + i32[p + 5]) + ' ' + i32[p + 3] + '\n';
+  for (let r = 0; r < st[3]; r++) {
+    const p = best[r];
+    out += buf.latin1Slice(rec[p + 2], rec[p + 2] + rec[p + 3]) + ' ' + rec[p + 1] + '\n';
   }
   writeFileSync(outDir + '/' + name.slice(0, -3) + '.out', out);
 }

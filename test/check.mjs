@@ -83,11 +83,6 @@ if (kit && existsSync(join(kit, 'examples/input'))) {
   }
 }
 
-try {
-  execFileSync(process.execPath, [join(root, 'wasm/build.mjs'), '--check'], { stdio: 'inherit' });
-} catch {
-  failed++;
-}
 rmSync(work, { recursive: true, force: true });
 console.log(failed ? `${failed} failed` : 'all passed');
 process.exit(failed ? 1 : 0);
